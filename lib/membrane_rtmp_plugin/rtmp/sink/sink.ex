@@ -38,18 +38,10 @@ defmodule Membrane.RTMP.Sink do
       :reset_timestamps,
       :video_bitrate,
       :audio_bitrate,
-      :on_closed_by_peer,
       :frame_buffer,
       :forward_mode?
     ]
-    defstruct @enforce_keys ++
-                [
-                  attempts: 0,
-                  native: nil,
-                  ready?: false,
-                  video_base_dts: nil,
-                  closed_by_peer?: false
-                ]
+    defstruct @enforce_keys ++ [attempts: 0, native: nil, ready?: false, video_base_dts: nil]
 
     @type t :: %__MODULE__{
             rtmp_url: String.t(),
@@ -58,7 +50,6 @@ defmodule Membrane.RTMP.Sink do
             reset_timestamps: boolean(),
             video_bitrate: non_neg_integer(),
             audio_bitrate: non_neg_integer(),
-            on_closed_by_peer: :raise | :notify,
             attempts: non_neg_integer(),
             native: reference() | nil,
             # Keys here are the pad names.
@@ -69,8 +60,7 @@ defmodule Membrane.RTMP.Sink do
             # remaining pad are simply forwarded to the output.
             # Always on if a single track is connected
             forward_mode?: boolean(),
-            video_base_dts: Membrane.Time.t() | nil,
-            closed_by_peer?: boolean()
+            video_base_dts: Membrane.Time.t() | nil
           }
   end
 
@@ -131,15 +121,6 @@ defmodule Membrane.RTMP.Sink do
                 Audio bitrate in bits per second, advertised as `audiodatarate` in the FLV metadata.
                 `0` leaves it undeclared.
                 """
-              ],
-              on_closed_by_peer: [
-                spec: :raise | :notify,
-                default: :raise,
-                description: """
-                What the sink does when the remote side closes the connection during the stream.
-                `:raise` raises `Membrane.RTMP.Sink.ClosedByPeerError`.
-                `:notify` sends `:closed_by_peer` to the parent and stops consuming the input.
-                """
               ]
 
   @impl true
@@ -169,7 +150,6 @@ defmodule Membrane.RTMP.Sink do
       reset_timestamps: options.reset_timestamps,
       video_bitrate: options.video_bitrate,
       audio_bitrate: options.audio_bitrate,
-      on_closed_by_peer: options.on_closed_by_peer,
       frame_buffer: frame_buffer,
       forward_mode?: single_track?
     }
@@ -260,17 +240,12 @@ defmodule Membrane.RTMP.Sink do
   end
 
   @impl true
-  def handle_buffer(_pad, _buffer, _ctx, %{closed_by_peer?: true} = state) do
-    {[], state}
-  end
-
   def handle_buffer(pad, buffer, _ctx, %{ready?: false} = state) do
     {[], fill_frame_buffer(state, pad, buffer)}
   end
 
   def handle_buffer(pad, buffer, _ctx, %{forward_mode?: true} = state) do
-    {actions, state} = write_frame(state, pad, buffer)
-    {actions ++ [demand: pad], state}
+    {[demand: pad], write_frame(state, pad, buffer)}
   end
 
   def handle_buffer(pad, buffer, _ctx, state) do
@@ -280,10 +255,6 @@ defmodule Membrane.RTMP.Sink do
   end
 
   @impl true
-  def handle_end_of_stream(_pad, _ctx, %{closed_by_peer?: true} = state) do
-    {[], state}
-  end
-
   def handle_end_of_stream(Pad.ref(type, 0), _ctx, state) do
     cond do
       state.forward_mode? ->
@@ -307,8 +278,8 @@ defmodule Membrane.RTMP.Sink do
           end
           |> then(&Pad.ref(&1, 0))
 
-        {actions, state} = flush_frame_buffer(state)
-        {actions ++ [demand: other_pad], %{state | forward_mode?: true}}
+        state = flush_frame_buffer(state)
+        {[demand: other_pad], %{state | forward_mode?: true}}
 
       true ->
         {[], state}
@@ -375,9 +346,12 @@ defmodule Membrane.RTMP.Sink do
         |> Ratio.ceil()
       end)
 
-    {actions, state} = write_frame(state, pad, buffer)
-    state = put_frame(state, pad, nil)
-    {actions ++ build_demand(state), state}
+    state =
+      state
+      |> write_frame(pad, buffer)
+      |> put_frame(pad, nil)
+
+    {build_demand(state), state}
   end
 
   defp flush_frame_buffer(%{frame_buffer: frame_buffer} = state) do
@@ -388,9 +362,10 @@ defmodule Membrane.RTMP.Sink do
         Buffer.get_dts_or_pts(left) <= Buffer.get_dts_or_pts(right)
       end)
 
-    Enum.flat_map_reduce(pads_with_buffer, state, fn {pad, buffer}, state ->
-      {actions, state} = write_frame(state, pad, buffer)
-      {actions, put_frame(state, pad, nil)}
+    Enum.reduce(pads_with_buffer, state, fn {pad, buffer}, state ->
+      state
+      |> write_frame(pad, buffer)
+      |> put_frame(pad, nil)
     end)
   end
 
@@ -398,16 +373,12 @@ defmodule Membrane.RTMP.Sink do
     %{state | frame_buffer: Map.put(state.frame_buffer, pad, buffer)}
   end
 
-  defp write_frame(%{closed_by_peer?: true} = state, _pad, _buffer) do
-    {[], state}
-  end
-
   defp write_frame(state, Pad.ref(:audio, 0), buffer) do
     buffer_pts = Ratio.ceil(buffer.pts)
 
     case Native.write_audio_frame(state.native, buffer.payload, buffer_pts) do
       {:ok, native} ->
-        {[], %{state | native: native}}
+        %{state | native: native}
 
       {:error, :closed_by_peer} ->
         closed_by_peer(state)
@@ -428,7 +399,7 @@ defmodule Membrane.RTMP.Sink do
            buffer.metadata.h264.key_frame?
          ) do
       {:ok, native} ->
-        {[], %{state | native: native}}
+        %{state | native: native}
 
       {:error, :closed_by_peer} ->
         closed_by_peer(state)
@@ -441,12 +412,7 @@ defmodule Membrane.RTMP.Sink do
   defp closed_by_peer(state) do
     # The remote side may have closed only its sending direction, so we still end the publish and close ours.
     Native.finalize_stream(state.native)
-
-    if state.on_closed_by_peer == :raise do
-      raise ClosedByPeerError
-    end
-
-    {[notify_parent: :closed_by_peer], %{state | closed_by_peer?: true}}
+    raise ClosedByPeerError
   end
 
   defp buffer_timings(buffer, state) do

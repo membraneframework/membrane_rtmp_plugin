@@ -89,23 +89,22 @@ defmodule Membrane.RTMP.SinkTest do
   end
 
   @tag :tmp_dir
-  test "Notifies the parent when the server closes the connection" do
-    pipeline = start_sink_pipeline_with_closing_server(on_closed_by_peer: :notify)
-
-    assert_pipeline_notified(pipeline, :rtmp_sink, :closed_by_peer, 5_000)
-    refute_pipeline_notified(pipeline, :rtmp_sink, :closed_by_peer, 300)
-    Pipeline.terminate(pipeline)
-  end
-
-  @tag :tmp_dir
   test "Raises when the server closes the connection" do
-    pipeline = start_sink_pipeline_with_closing_server([])
-    ref = Process.monitor(pipeline)
+    handle_new_client = fn client_ref, _app, _stream_key ->
+      Membrane.RTMPServer.ClientHandler.demand_data(client_ref, 1)
 
-    assert_receive {:DOWN, ^ref, :process, _pid,
-                    {:membrane_child_crash, :rtmp_sink,
-                     {%Membrane.RTMP.Sink.ClosedByPeerError{}, _stacktrace}}},
-                   5_000
+      # Killing the socket owner a moment after the publish drops the connection mid-stream.
+      spawn(fn ->
+        Process.sleep(300)
+        Process.exit(client_ref, :kill)
+      end)
+
+      Membrane.RTMP.Source.ClientHandlerImpl
+    end
+
+    handle_new_client
+    |> start_sink_pipeline_with_server()
+    |> assert_closed_by_peer()
   end
 
   defmodule ReportingClientHandler do
@@ -154,31 +153,24 @@ defmodule Membrane.RTMP.SinkTest do
       {ReportingClientHandler, test_pid}
     end
 
-    pipeline = start_sink_pipeline_with_server(handle_new_client, on_closed_by_peer: :notify)
+    handle_new_client
+    |> start_sink_pipeline_with_server()
+    |> assert_closed_by_peer()
 
-    assert_pipeline_notified(pipeline, :rtmp_sink, :closed_by_peer, 5_000)
     assert_receive :delete_stream, 2_000
     assert_receive :connection_closed, 2_000
-    Pipeline.terminate(pipeline)
   end
 
-  defp start_sink_pipeline_with_closing_server(sink_opts) do
-    handle_new_client = fn client_ref, _app, _stream_key ->
-      Membrane.RTMPServer.ClientHandler.demand_data(client_ref, 1)
+  defp assert_closed_by_peer(pipeline) do
+    ref = Process.monitor(pipeline)
 
-      # Killing the socket owner a moment after the publish drops the connection mid-stream.
-      spawn(fn ->
-        Process.sleep(300)
-        Process.exit(client_ref, :kill)
-      end)
-
-      Membrane.RTMP.Source.ClientHandlerImpl
-    end
-
-    start_sink_pipeline_with_server(handle_new_client, sink_opts)
+    assert_receive {:DOWN, ^ref, :process, _pid,
+                    {:membrane_child_crash, :rtmp_sink,
+                     {%Membrane.RTMP.Sink.ClosedByPeerError{}, _stacktrace}}},
+                   5_000
   end
 
-  defp start_sink_pipeline_with_server(handle_new_client, sink_opts) do
+  defp start_sink_pipeline_with_server(handle_new_client) do
     import Membrane.ChildrenSpec
 
     {:ok, server} = Membrane.RTMPServer.start_link(port: 0, handle_new_client: handle_new_client)
@@ -202,12 +194,11 @@ defmodule Membrane.RTMP.SinkTest do
     end
 
     source = %Membrane.Testing.Source{output: {0, generator}, stream_format: stream_format}
-    sink = struct!(Membrane.RTMP.Sink, [rtmp_url: rtmp_url, tracks: [:audio]] ++ sink_opts)
 
     spec =
       child(:source, source)
       |> via_in(Pad.ref(:audio, 0))
-      |> child(:rtmp_sink, sink)
+      |> child(:rtmp_sink, %Membrane.RTMP.Sink{rtmp_url: rtmp_url, tracks: [:audio]})
 
     Pipeline.start_supervised!(spec: spec, test_process: self())
   end
