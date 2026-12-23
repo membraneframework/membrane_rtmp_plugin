@@ -262,6 +262,10 @@ defmodule Membrane.RTMP.Sink do
   end
 
   @impl true
+  def handle_buffer(pad, _buffer, _ctx, %{connection_closed?: true} = state) do
+    {[demand: pad], state}
+  end
+
   def handle_buffer(pad, buffer, _ctx, %{ready?: false} = state) do
     {[], fill_frame_buffer(state, pad, buffer)}
   end
@@ -419,8 +423,14 @@ defmodule Membrane.RTMP.Sink do
 
   defp handle_write_result({:error, :closed_by_peer}, _type, state) do
     case state.on_connection_closed do
-      :raise_error -> raise ClosedByPeerError
-      :drop_buffers -> {[notify_parent: :connection_closed], %{state | connection_closed?: true}}
+      :raise_error ->
+        raise ClosedByPeerError
+
+      :drop_buffers ->
+        # A buffer left waiting for interleaving would keep its pad from ever being demanded again.
+        frame_buffer = Map.new(state.frame_buffer, fn {pad, _buffer} -> {pad, nil} end)
+        state = %{state | connection_closed?: true, frame_buffer: frame_buffer}
+        {[notify_parent: :connection_closed], state}
     end
   end
 

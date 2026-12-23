@@ -120,12 +120,16 @@ defmodule Membrane.RTMP.SinkTest do
       Membrane.RTMP.Source.ClientHandlerImpl
     end
 
+    {:ok, server} = Membrane.RTMPServer.start_link(port: 0, handle_new_client: handle_new_client)
+    rtmp_url = "rtmp://localhost:#{Membrane.RTMPServer.get_port(server)}/app/key"
+
     pipeline =
-      start_sink_pipeline_with_server(handle_new_client, on_connection_closed: :drop_buffers)
+      start_sink_pipeline(rtmp_url, [:audio, :video], on_connection_closed: :drop_buffers)
 
     assert_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 5_000)
-    refute_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 500)
-    assert Process.alive?(pipeline)
+    assert_end_of_stream(pipeline, :rtmp_sink, Pad.ref(:video, 0), 5_000)
+    assert_end_of_stream(pipeline, :rtmp_sink, Pad.ref(:audio, 0), 5_000)
+    refute_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 0)
   end
 
   defmodule ReportingClientHandler do
@@ -191,7 +195,7 @@ defmodule Membrane.RTMP.SinkTest do
                    5_000
   end
 
-  defp start_sink_pipeline_with_server(handle_new_client, sink_opts \\ []) do
+  defp start_sink_pipeline_with_server(handle_new_client) do
     import Membrane.ChildrenSpec
 
     {:ok, server} = Membrane.RTMPServer.start_link(port: 0, handle_new_client: handle_new_client)
@@ -219,10 +223,7 @@ defmodule Membrane.RTMP.SinkTest do
     spec =
       child(:source, source)
       |> via_in(Pad.ref(:audio, 0))
-      |> child(
-        :rtmp_sink,
-        struct!(Membrane.RTMP.Sink, [rtmp_url: rtmp_url, tracks: [:audio]] ++ sink_opts)
-      )
+      |> child(:rtmp_sink, %Membrane.RTMP.Sink{rtmp_url: rtmp_url, tracks: [:audio]})
 
     Pipeline.start_supervised!(spec: spec, test_process: self())
   end
