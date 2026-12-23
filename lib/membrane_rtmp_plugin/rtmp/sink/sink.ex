@@ -269,7 +269,8 @@ defmodule Membrane.RTMP.Sink do
   end
 
   def handle_buffer(pad, buffer, _ctx, %{forward_mode?: true} = state) do
-    unless_closed_by_peer([demand: pad], write_frame(state, pad, buffer))
+    {actions, state} = write_frame(state, pad, buffer)
+    {actions ++ [demand: pad], state}
   end
 
   def handle_buffer(pad, buffer, _ctx, state) do
@@ -306,8 +307,8 @@ defmodule Membrane.RTMP.Sink do
           end
           |> then(&Pad.ref(&1, 0))
 
-        state = flush_frame_buffer(state)
-        unless_closed_by_peer([demand: other_pad], %{state | forward_mode?: true})
+        {actions, state} = flush_frame_buffer(state)
+        {actions ++ [demand: other_pad], %{state | forward_mode?: true}}
 
       true ->
         {[], state}
@@ -374,12 +375,9 @@ defmodule Membrane.RTMP.Sink do
         |> Ratio.ceil()
       end)
 
-    state =
-      state
-      |> write_frame(pad, buffer)
-      |> put_frame(pad, nil)
-
-    unless_closed_by_peer(build_demand(state), state)
+    {actions, state} = write_frame(state, pad, buffer)
+    state = put_frame(state, pad, nil)
+    {actions ++ build_demand(state), state}
   end
 
   defp flush_frame_buffer(%{frame_buffer: frame_buffer} = state) do
@@ -390,10 +388,9 @@ defmodule Membrane.RTMP.Sink do
         Buffer.get_dts_or_pts(left) <= Buffer.get_dts_or_pts(right)
       end)
 
-    Enum.reduce(pads_with_buffer, state, fn {pad, buffer}, state ->
-      state
-      |> write_frame(pad, buffer)
-      |> put_frame(pad, nil)
+    Enum.flat_map_reduce(pads_with_buffer, state, fn {pad, buffer}, state ->
+      {actions, state} = write_frame(state, pad, buffer)
+      {actions, put_frame(state, pad, nil)}
     end)
   end
 
@@ -401,12 +398,16 @@ defmodule Membrane.RTMP.Sink do
     %{state | frame_buffer: Map.put(state.frame_buffer, pad, buffer)}
   end
 
+  defp write_frame(%{closed_by_peer?: true} = state, _pad, _buffer) do
+    {[], state}
+  end
+
   defp write_frame(state, Pad.ref(:audio, 0), buffer) do
     buffer_pts = Ratio.ceil(buffer.pts)
 
     case Native.write_audio_frame(state.native, buffer.payload, buffer_pts) do
       {:ok, native} ->
-        %{state | native: native}
+        {[], %{state | native: native}}
 
       {:error, :closed_by_peer} ->
         closed_by_peer(state)
@@ -427,7 +428,7 @@ defmodule Membrane.RTMP.Sink do
            buffer.metadata.h264.key_frame?
          ) do
       {:ok, native} ->
-        %{state | native: native}
+        {[], %{state | native: native}}
 
       {:error, :closed_by_peer} ->
         closed_by_peer(state)
@@ -445,15 +446,7 @@ defmodule Membrane.RTMP.Sink do
       raise ClosedByPeerError
     end
 
-    %{state | closed_by_peer?: true}
-  end
-
-  defp unless_closed_by_peer(_actions, %{closed_by_peer?: true} = state) do
-    {[notify_parent: :closed_by_peer], state}
-  end
-
-  defp unless_closed_by_peer(actions, state) do
-    {actions, state}
+    {[notify_parent: :closed_by_peer], %{state | closed_by_peer?: true}}
   end
 
   defp buffer_timings(buffer, state) do
