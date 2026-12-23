@@ -5,6 +5,8 @@ const AVRational MEMBRANE_TIME_BASE = (AVRational){1, 1000000000};
 
 void handle_init_state(State *state);
 
+// av_write_frame also reads from the socket to pick up server messages, so
+// it can return AVERROR_EOF, which only a read produces.
 static bool is_closed_by_peer(int av_err) {
   return av_err == AVERROR(EPIPE) || av_err == AVERROR(ECONNRESET) ||
          av_err == AVERROR_EOF;
