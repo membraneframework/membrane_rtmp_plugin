@@ -5,6 +5,11 @@ const AVRational MEMBRANE_TIME_BASE = (AVRational){1, 1000000000};
 
 void handle_init_state(State *state);
 
+static bool is_closed_by_peer(int av_err) {
+  return av_err == AVERROR(EPIPE) || av_err == AVERROR(ECONNRESET) ||
+         av_err == AVERROR_EOF;
+}
+
 UNIFEX_TERM create(UnifexEnv *env, char *rtmp_url, int audio_present,
                    int video_present) {
   State *state = unifex_alloc_state(env);
@@ -28,7 +33,7 @@ end:
 
 UNIFEX_TERM try_connect(UnifexEnv *env, State *state) {
   if (!state->output_ctx) {
-    return try_connect_result_error_closed(env);
+    return try_connect_result_error_closed_by_us(env);
   }
   const char *rtmp_url = state->output_ctx->url;
   if (!(state->output_ctx->oformat->flags & AVFMT_NOFILE)) {
@@ -78,7 +83,7 @@ UNIFEX_TERM init_video_stream(UnifexEnv *env, State *state, int width,
                               UnifexPayload *avc_config) {
   AVStream *video_stream;
   if (!state->output_ctx) {
-    return init_video_stream_result_error_closed(env);
+    return init_video_stream_result_error_closed_by_us(env);
   }
   if (state->video_stream_index != -1) {
     return init_video_stream_result_error_stream_format_resent(env);
@@ -127,7 +132,7 @@ UNIFEX_TERM init_audio_stream(UnifexEnv *env, State *state, int channels,
                               UnifexPayload *aac_config) {
   AVStream *audio_stream;
   if (!state->output_ctx) {
-    return init_audio_stream_result_error_closed(env);
+    return init_audio_stream_result_error_closed_by_us(env);
   }
   if (state->audio_stream_index != -1) {
     return init_audio_stream_result_error_stream_format_resent(env);
@@ -180,7 +185,7 @@ UNIFEX_TERM write_video_frame(UnifexEnv *env, State *state,
                               UnifexPayload *frame, int64_t dts, int64_t pts,
                               int is_key_frame) {
   if (!state->output_ctx) {
-    return write_video_frame_result_error_closed(env);
+    return write_video_frame_result_error_closed_by_us(env);
   }
   if (state->video_stream_index == -1) {
     return write_video_frame_result_error_not_initialized(env);
@@ -220,6 +225,10 @@ UNIFEX_TERM write_video_frame(UnifexEnv *env, State *state,
 
   int result = av_write_frame(state->output_ctx, packet);
 
+  if (is_closed_by_peer(result)) {
+    write_frame_result = write_video_frame_result_error_closed_by_peer(env);
+    goto end;
+  }
   if (result) {
     write_frame_result =
         write_video_frame_result_error(env, av_err2str(result));
@@ -235,7 +244,7 @@ end:
 UNIFEX_TERM write_audio_frame(UnifexEnv *env, State *state,
                               UnifexPayload *frame, int64_t pts) {
   if (!state->output_ctx) {
-    return write_audio_frame_result_error_closed(env);
+    return write_audio_frame_result_error_closed_by_us(env);
   }
   if (state->audio_stream_index == -1) {
     return write_audio_frame_result_error_not_initialized(env);
@@ -270,6 +279,10 @@ UNIFEX_TERM write_audio_frame(UnifexEnv *env, State *state,
 
   int result = av_write_frame(state->output_ctx, packet);
 
+  if (is_closed_by_peer(result)) {
+    write_frame_result = write_audio_frame_result_error_closed_by_peer(env);
+    goto end;
+  }
   if (result) {
     write_frame_result =
         write_audio_frame_result_error(env, av_err2str(result));

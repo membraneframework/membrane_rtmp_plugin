@@ -88,6 +88,188 @@ defmodule Membrane.RTMP.SinkTest do
     assert amf_number(flv, "audiodatarate") == 128_000 / 1024
   end
 
+  @tag :tmp_dir
+  test "Raises when the server closes the connection" do
+    handle_new_client = fn client_ref, _app, _stream_key ->
+      Membrane.RTMPServer.ClientHandler.demand_data(client_ref, 1)
+
+      # Killing the socket owner a moment after the publish drops the connection mid-stream.
+      spawn(fn ->
+        Process.sleep(300)
+        Process.exit(client_ref, :kill)
+      end)
+
+      Membrane.RTMP.Source.ClientHandlerImpl
+    end
+
+    handle_new_client
+    |> start_sink_pipeline_with_server()
+    |> assert_closed_by_peer()
+  end
+
+  @tag :tmp_dir
+  test "Drops buffers and notifies the parent when the server closes the connection" do
+    handle_new_client = fn client_ref, _app, _stream_key ->
+      Membrane.RTMPServer.ClientHandler.demand_data(client_ref, 1)
+
+      spawn(fn ->
+        Process.sleep(300)
+        Process.exit(client_ref, :kill)
+      end)
+
+      Membrane.RTMP.Source.ClientHandlerImpl
+    end
+
+    {:ok, server} = Membrane.RTMPServer.start_link(port: 0, handle_new_client: handle_new_client)
+    rtmp_url = "rtmp://localhost:#{Membrane.RTMPServer.get_port(server)}/app/key"
+
+    pipeline =
+      start_sink_pipeline(rtmp_url, [:audio, :video], on_connection_closed: :drop_buffers)
+
+    assert_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 5_000)
+    assert_end_of_stream(pipeline, :rtmp_sink, Pad.ref(:video, 0), 5_000)
+    assert_end_of_stream(pipeline, :rtmp_sink, Pad.ref(:audio, 0), 5_000)
+    refute_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 0)
+  end
+
+  defmodule ReportingClientHandler do
+    @behaviour Membrane.RTMPServer.ClientHandler
+
+    @impl true
+    def handle_init(test_pid) do
+      test_pid
+    end
+
+    @impl true
+    def handle_data_available(_payload, test_pid) do
+      test_pid
+    end
+
+    @impl true
+    def handle_delete_stream(test_pid) do
+      send(test_pid, :delete_stream)
+      test_pid
+    end
+
+    @impl true
+    def handle_connection_closed(test_pid) do
+      send(test_pid, :connection_closed)
+      test_pid
+    end
+
+    @impl true
+    def handle_info(_message, test_pid) do
+      test_pid
+    end
+  end
+
+  @tag :tmp_dir
+  test "Ends the publish when the server only stops sending" do
+    test_pid = self()
+
+    handle_new_client = fn client_ref, _app, _stream_key ->
+      Membrane.RTMPServer.ClientHandler.demand_data(client_ref, 1_000_000)
+
+      spawn(fn ->
+        Process.sleep(300)
+        :gen_tcp.shutdown(:sys.get_state(client_ref).socket, :write)
+      end)
+
+      {ReportingClientHandler, test_pid}
+    end
+
+    handle_new_client
+    |> start_sink_pipeline_with_server()
+    |> assert_closed_by_peer()
+
+    assert_receive :delete_stream, 2_000
+    assert_receive :connection_closed, 2_000
+  end
+
+  @tag :tmp_dir
+  test "Ends the publish when dropping buffers after the server stops sending" do
+    test_pid = self()
+
+    handle_new_client = fn client_ref, _app, _stream_key ->
+      Membrane.RTMPServer.ClientHandler.demand_data(client_ref, 1_000_000)
+
+      spawn(fn ->
+        Process.sleep(300)
+        :gen_tcp.shutdown(:sys.get_state(client_ref).socket, :write)
+      end)
+
+      {ReportingClientHandler, test_pid}
+    end
+
+    resend_stream_format = :atomics.new(1, [])
+    sink_opts = [on_connection_closed: :drop_buffers]
+
+    pipeline =
+      start_sink_pipeline_with_server(handle_new_client, sink_opts, resend_stream_format)
+
+    assert_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 5_000)
+    assert_receive :delete_stream, 2_000
+    assert_receive :connection_closed, 2_000
+
+    ref = Process.monitor(pipeline)
+    :atomics.put(resend_stream_format, 1, 1)
+    refute_receive {:DOWN, ^ref, :process, _pid, _reason}, 500
+  end
+
+  defp assert_closed_by_peer(pipeline) do
+    ref = Process.monitor(pipeline)
+
+    assert_receive {:DOWN, ^ref, :process, _pid,
+                    {:membrane_child_crash, :rtmp_sink,
+                     {%Membrane.RTMP.Sink.ClosedByPeerError{}, _stacktrace}}},
+                   5_000
+  end
+
+  defp start_sink_pipeline_with_server(
+         handle_new_client,
+         sink_opts \\ [],
+         resend_stream_format \\ :atomics.new(1, [])
+       ) do
+    import Membrane.ChildrenSpec
+
+    {:ok, server} = Membrane.RTMPServer.start_link(port: 0, handle_new_client: handle_new_client)
+
+    rtmp_url = "rtmp://localhost:#{Membrane.RTMPServer.get_port(server)}/app/key"
+
+    stream_format = %Membrane.AAC{
+      profile: :LC,
+      sample_rate: 44_100,
+      channels: 2,
+      samples_per_frame: 1024
+    }
+
+    generator = fn pts, size ->
+      buffers =
+        Enum.map(0..(size - 1), fn i ->
+          %Membrane.Buffer{payload: <<0::8000>>, pts: Membrane.Time.milliseconds(pts + i)}
+        end)
+
+      format_actions =
+        if :atomics.get(resend_stream_format, 1) == 1,
+          do: [stream_format: {:output, stream_format}],
+          else: []
+
+      {format_actions ++ [buffer: {:output, buffers}], pts + size}
+    end
+
+    source = %Membrane.Testing.Source{output: {0, generator}, stream_format: stream_format}
+
+    spec =
+      child(:source, source)
+      |> via_in(Pad.ref(:audio, 0))
+      |> child(
+        :rtmp_sink,
+        struct!(Membrane.RTMP.Sink, [rtmp_url: rtmp_url, tracks: [:audio]] ++ sink_opts)
+      )
+
+    Pipeline.start_supervised!(spec: spec, test_process: self())
+  end
+
   defp amf_number(flv, key) do
     {pos, len} = :binary.match(flv, key)
     <<0, value::float-64-big>> = binary_part(flv, pos + len, 9)
