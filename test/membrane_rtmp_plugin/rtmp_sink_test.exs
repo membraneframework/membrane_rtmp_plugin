@@ -108,9 +108,61 @@ defmodule Membrane.RTMP.SinkTest do
                    5_000
   end
 
-  defp start_sink_pipeline_with_closing_server(sink_opts) do
-    import Membrane.ChildrenSpec
+  defmodule ReportingClientHandler do
+    @behaviour Membrane.RTMPServer.ClientHandler
 
+    @impl true
+    def handle_init(test_pid) do
+      test_pid
+    end
+
+    @impl true
+    def handle_data_available(_payload, test_pid) do
+      test_pid
+    end
+
+    @impl true
+    def handle_delete_stream(test_pid) do
+      send(test_pid, :delete_stream)
+      test_pid
+    end
+
+    @impl true
+    def handle_connection_closed(test_pid) do
+      send(test_pid, :connection_closed)
+      test_pid
+    end
+
+    @impl true
+    def handle_info(_message, test_pid) do
+      test_pid
+    end
+  end
+
+  @tag :tmp_dir
+  test "Ends the publish when the server only stops sending" do
+    test_pid = self()
+
+    handle_new_client = fn client_ref, _app, _stream_key ->
+      Membrane.RTMPServer.ClientHandler.demand_data(client_ref, 1_000_000)
+
+      spawn(fn ->
+        Process.sleep(300)
+        :gen_tcp.shutdown(:sys.get_state(client_ref).socket, :write)
+      end)
+
+      {ReportingClientHandler, test_pid}
+    end
+
+    pipeline = start_sink_pipeline_with_server(handle_new_client, on_closed_by_peer: :notify)
+
+    assert_pipeline_notified(pipeline, :rtmp_sink, :closed_by_peer, 5_000)
+    assert_receive :delete_stream, 2_000
+    assert_receive :connection_closed, 2_000
+    Pipeline.terminate(pipeline)
+  end
+
+  defp start_sink_pipeline_with_closing_server(sink_opts) do
     handle_new_client = fn client_ref, _app, _stream_key ->
       Membrane.RTMPServer.ClientHandler.demand_data(client_ref, 1)
 
@@ -122,6 +174,12 @@ defmodule Membrane.RTMP.SinkTest do
 
       Membrane.RTMP.Source.ClientHandlerImpl
     end
+
+    start_sink_pipeline_with_server(handle_new_client, sink_opts)
+  end
+
+  defp start_sink_pipeline_with_server(handle_new_client, sink_opts) do
+    import Membrane.ChildrenSpec
 
     {:ok, server} = Membrane.RTMPServer.start_link(port: 0, handle_new_client: handle_new_client)
 
