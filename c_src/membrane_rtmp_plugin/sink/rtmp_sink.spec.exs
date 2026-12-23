@@ -34,6 +34,7 @@ spec write_video_frame(state, frame :: payload, dts :: int64, pts :: int64, is_k
        | {:error :: label, :closed :: label}
        | {:error :: label, :not_initialized :: label}
        | {:error :: label, :not_ready :: label}
+       | {:error :: label, :connection_closed :: label}
        | {:error :: label, reason :: string}
 
 spec init_audio_stream(
@@ -53,6 +54,7 @@ spec write_audio_frame(state, frame :: payload, pts :: int64) ::
        | {:error :: label, :closed :: label}
        | {:error :: label, :not_initialized :: label}
        | {:error :: label, :not_ready :: label}
+       | {:error :: label, :connection_closed :: label}
        | {:error :: label, reason :: string}
 
 dirty :io, write_video_frame: 5, write_audio_frame: 3, try_connect: 1

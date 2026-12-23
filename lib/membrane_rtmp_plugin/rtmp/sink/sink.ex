@@ -19,6 +19,13 @@ defmodule Membrane.RTMP.Sink do
   @connection_attempt_interval 500
   @type track_type :: :audio | :video
 
+  defmodule ConnectionClosedError do
+    @moduledoc """
+    Raised by `Membrane.RTMP.Sink` when the remote side closes the connection during the stream.
+    """
+    defexception message: "the RTMP connection was closed by the remote side"
+  end
+
   defmodule State do
     @moduledoc false
 
@@ -31,10 +38,18 @@ defmodule Membrane.RTMP.Sink do
       :reset_timestamps,
       :video_bitrate,
       :audio_bitrate,
+      :on_connection_closed,
       :frame_buffer,
       :forward_mode?
     ]
-    defstruct @enforce_keys ++ [attempts: 0, native: nil, ready?: false, video_base_dts: nil]
+    defstruct @enforce_keys ++
+                [
+                  attempts: 0,
+                  native: nil,
+                  ready?: false,
+                  video_base_dts: nil,
+                  connection_closed?: false
+                ]
 
     @type t :: %__MODULE__{
             rtmp_url: String.t(),
@@ -43,6 +58,7 @@ defmodule Membrane.RTMP.Sink do
             reset_timestamps: boolean(),
             video_bitrate: non_neg_integer(),
             audio_bitrate: non_neg_integer(),
+            on_connection_closed: :raise | :notify,
             attempts: non_neg_integer(),
             native: reference() | nil,
             # Keys here are the pad names.
@@ -53,7 +69,8 @@ defmodule Membrane.RTMP.Sink do
             # remaining pad are simply forwarded to the output.
             # Always on if a single track is connected
             forward_mode?: boolean(),
-            video_base_dts: Membrane.Time.t() | nil
+            video_base_dts: Membrane.Time.t() | nil,
+            connection_closed?: boolean()
           }
   end
 
@@ -114,6 +131,15 @@ defmodule Membrane.RTMP.Sink do
                 Audio bitrate in bits per second, advertised as `audiodatarate` in the FLV metadata.
                 `0` leaves it undeclared.
                 """
+              ],
+              on_connection_closed: [
+                spec: :raise | :notify,
+                default: :raise,
+                description: """
+                What the sink does when the remote side closes the connection during the stream.
+                `:raise` raises `Membrane.RTMP.Sink.ConnectionClosedError`.
+                `:notify` sends `:connection_closed` to the parent and stops consuming the input.
+                """
               ]
 
   @impl true
@@ -143,6 +169,7 @@ defmodule Membrane.RTMP.Sink do
       reset_timestamps: options.reset_timestamps,
       video_bitrate: options.video_bitrate,
       audio_bitrate: options.audio_bitrate,
+      on_connection_closed: options.on_connection_closed,
       frame_buffer: frame_buffer,
       forward_mode?: single_track?
     }
@@ -238,7 +265,7 @@ defmodule Membrane.RTMP.Sink do
   end
 
   def handle_buffer(pad, buffer, _ctx, %{forward_mode?: true} = state) do
-    {[demand: pad], write_frame(state, pad, buffer)}
+    unless_connection_closed([demand: pad], write_frame(state, pad, buffer))
   end
 
   def handle_buffer(pad, buffer, _ctx, state) do
@@ -248,6 +275,10 @@ defmodule Membrane.RTMP.Sink do
   end
 
   @impl true
+  def handle_end_of_stream(_pad, _ctx, %{connection_closed?: true} = state) do
+    {[], state}
+  end
+
   def handle_end_of_stream(Pad.ref(type, 0), _ctx, state) do
     cond do
       state.forward_mode? ->
@@ -272,7 +303,7 @@ defmodule Membrane.RTMP.Sink do
           |> then(&Pad.ref(&1, 0))
 
         state = flush_frame_buffer(state)
-        {[demand: other_pad], %{state | forward_mode?: true}}
+        unless_connection_closed([demand: other_pad], %{state | forward_mode?: true})
 
       true ->
         {[], state}
@@ -344,7 +375,7 @@ defmodule Membrane.RTMP.Sink do
       |> write_frame(pad, buffer)
       |> put_frame(pad, nil)
 
-    {build_demand(state), state}
+    unless_connection_closed(build_demand(state), state)
   end
 
   defp flush_frame_buffer(%{frame_buffer: frame_buffer} = state) do
@@ -373,6 +404,9 @@ defmodule Membrane.RTMP.Sink do
       {:ok, native} ->
         %{state | native: native}
 
+      {:error, :connection_closed} ->
+        connection_closed(state)
+
       {:error, reason} ->
         raise "writing audio frame failed with reason: #{inspect(reason)}"
     end
@@ -391,10 +425,21 @@ defmodule Membrane.RTMP.Sink do
       {:ok, native} ->
         %{state | native: native}
 
+      {:error, :connection_closed} ->
+        connection_closed(state)
+
       {:error, reason} ->
         raise "writing video frame failed with reason: #{inspect(reason)}"
     end
   end
+
+  defp connection_closed(%{on_connection_closed: :raise}), do: raise(ConnectionClosedError)
+  defp connection_closed(state), do: %{state | connection_closed?: true}
+
+  defp unless_connection_closed(_actions, %{connection_closed?: true} = state),
+    do: {[notify_parent: :connection_closed], state}
+
+  defp unless_connection_closed(actions, state), do: {actions, state}
 
   defp buffer_timings(buffer, state) do
     dts = buffer.dts || buffer.pts

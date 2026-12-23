@@ -88,6 +88,71 @@ defmodule Membrane.RTMP.SinkTest do
     assert amf_number(flv, "audiodatarate") == 128_000 / 1024
   end
 
+  @tag :tmp_dir
+  test "Notifies the parent when the server closes the connection" do
+    pipeline = start_sink_pipeline_with_closing_server(on_connection_closed: :notify)
+
+    assert_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 5_000)
+    Pipeline.terminate(pipeline)
+  end
+
+  @tag :tmp_dir
+  test "Raises when the server closes the connection" do
+    pipeline = start_sink_pipeline_with_closing_server([])
+    ref = Process.monitor(pipeline)
+
+    assert_receive {:DOWN, ^ref, :process, _pid,
+                    {:membrane_child_crash, :rtmp_sink,
+                     {%Membrane.RTMP.Sink.ConnectionClosedError{}, _stacktrace}}},
+                   5_000
+  end
+
+  defp start_sink_pipeline_with_closing_server(sink_opts) do
+    import Membrane.ChildrenSpec
+
+    handle_new_client = fn client_ref, _app, _stream_key ->
+      Membrane.RTMPServer.ClientHandler.demand_data(client_ref, 1)
+
+      # Killing the socket owner a moment after the publish drops the connection mid-stream.
+      spawn(fn ->
+        Process.sleep(300)
+        Process.exit(client_ref, :kill)
+      end)
+
+      Membrane.RTMP.Source.ClientHandlerImpl
+    end
+
+    {:ok, server} = Membrane.RTMPServer.start_link(port: 0, handle_new_client: handle_new_client)
+
+    rtmp_url = "rtmp://localhost:#{Membrane.RTMPServer.get_port(server)}/app/key"
+
+    stream_format = %Membrane.AAC{
+      profile: :LC,
+      sample_rate: 44_100,
+      channels: 2,
+      samples_per_frame: 1024
+    }
+
+    generator = fn pts, size ->
+      buffers =
+        Enum.map(0..(size - 1), fn i ->
+          %Membrane.Buffer{payload: <<0::8000>>, pts: Membrane.Time.milliseconds(pts + i)}
+        end)
+
+      {[buffer: {:output, buffers}], pts + size}
+    end
+
+    source = %Membrane.Testing.Source{output: {0, generator}, stream_format: stream_format}
+    sink = struct!(Membrane.RTMP.Sink, [rtmp_url: rtmp_url, tracks: [:audio]] ++ sink_opts)
+
+    spec =
+      child(:source, source)
+      |> via_in(Pad.ref(:audio, 0))
+      |> child(:rtmp_sink, sink)
+
+    Pipeline.start_supervised!(spec: spec, test_process: self())
+  end
+
   defp amf_number(flv, key) do
     {pos, len} = :binary.match(flv, key)
     <<0, value::float-64-big>> = binary_part(flv, pos + len, 9)

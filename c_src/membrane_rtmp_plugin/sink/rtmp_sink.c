@@ -5,6 +5,11 @@ const AVRational MEMBRANE_TIME_BASE = (AVRational){1, 1000000000};
 
 void handle_init_state(State *state);
 
+static bool is_connection_closed(int av_err) {
+  return av_err == AVERROR(EPIPE) || av_err == AVERROR(ECONNRESET) ||
+         av_err == AVERROR_EOF;
+}
+
 UNIFEX_TERM create(UnifexEnv *env, char *rtmp_url, int audio_present,
                    int video_present) {
   State *state = unifex_alloc_state(env);
@@ -220,6 +225,10 @@ UNIFEX_TERM write_video_frame(UnifexEnv *env, State *state,
 
   int result = av_write_frame(state->output_ctx, packet);
 
+  if (is_connection_closed(result)) {
+    write_frame_result = write_video_frame_result_error_connection_closed(env);
+    goto end;
+  }
   if (result) {
     write_frame_result =
         write_video_frame_result_error(env, av_err2str(result));
@@ -270,6 +279,10 @@ UNIFEX_TERM write_audio_frame(UnifexEnv *env, State *state,
 
   int result = av_write_frame(state->output_ctx, packet);
 
+  if (is_connection_closed(result)) {
+    write_frame_result = write_audio_frame_result_error_connection_closed(env);
+    goto end;
+  }
   if (result) {
     write_frame_result =
         write_audio_frame_result_error(env, av_err2str(result));
