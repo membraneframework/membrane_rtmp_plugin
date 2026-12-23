@@ -57,4 +57,4 @@ spec write_audio_frame(state, frame :: payload, pts :: int64) ::
        | {:error :: label, :closed_by_peer :: label}
        | {:error :: label, reason :: string}
 
-dirty :io, write_video_frame: 5, write_audio_frame: 3, try_connect: 1
+dirty :io, write_video_frame: 5, write_audio_frame: 3, try_connect: 1, finalize_stream: 1
