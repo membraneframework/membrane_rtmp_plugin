@@ -90,9 +90,9 @@ defmodule Membrane.RTMP.SinkTest do
 
   @tag :tmp_dir
   test "Notifies the parent when the server closes the connection" do
-    pipeline = start_sink_pipeline_with_closing_server(on_connection_closed: :notify)
+    pipeline = start_sink_pipeline_with_closing_server(on_closed_by_peer: :notify)
 
-    assert_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 5_000)
+    assert_pipeline_notified(pipeline, :rtmp_sink, :closed_by_peer, 5_000)
     Pipeline.terminate(pipeline)
   end
 
@@ -103,7 +103,7 @@ defmodule Membrane.RTMP.SinkTest do
 
     assert_receive {:DOWN, ^ref, :process, _pid,
                     {:membrane_child_crash, :rtmp_sink,
-                     {%Membrane.RTMP.Sink.ConnectionClosedError{}, _stacktrace}}},
+                     {%Membrane.RTMP.Sink.ClosedByPeerError{}, _stacktrace}}},
                    5_000
   end
 
