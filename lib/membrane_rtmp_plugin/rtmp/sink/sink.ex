@@ -286,6 +286,10 @@ defmodule Membrane.RTMP.Sink do
   end
 
   @impl true
+  def handle_end_of_stream(_pad, _ctx, %{connection_closed?: true} = state) do
+    {[], state}
+  end
+
   def handle_end_of_stream(Pad.ref(type, 0), _ctx, state) do
     cond do
       state.forward_mode? ->
