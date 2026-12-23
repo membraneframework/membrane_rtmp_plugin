@@ -427,6 +427,9 @@ defmodule Membrane.RTMP.Sink do
         raise ClosedByPeerError
 
       :drop_buffers ->
+        # The sink stays alive, so the native destructor would not close our side of the connection.
+        Native.finalize_stream(state.native)
+
         # A buffer left waiting for interleaving would keep its pad from ever being demanded again.
         frame_buffer = Map.new(state.frame_buffer, fn {pad, _buffer} -> {pad, nil} end)
         state = %{state | connection_closed?: true, frame_buffer: frame_buffer}
