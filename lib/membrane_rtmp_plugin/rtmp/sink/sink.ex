@@ -404,7 +404,7 @@ defmodule Membrane.RTMP.Sink do
       {:ok, native} ->
         %{state | native: native}
 
-      {:error, :connection_closed} ->
+      {:error, :closed_by_peer} ->
         connection_closed(state)
 
       {:error, reason} ->
@@ -425,7 +425,7 @@ defmodule Membrane.RTMP.Sink do
       {:ok, native} ->
         %{state | native: native}
 
-      {:error, :connection_closed} ->
+      {:error, :closed_by_peer} ->
         connection_closed(state)
 
       {:error, reason} ->

@@ -22,8 +22,8 @@ defmodule Membrane.RTMP.Sink.NativeTest do
     assert {:ok, false, native} = Native.init_video_stream(native, 640, 480, 0, <<>>)
     assert :ok = Native.finalize_stream(native)
 
-    assert {:error, :closed} = Native.try_connect(native)
-    assert {:error, :closed} = Native.write_video_frame(native, <<0>>, 0, 0, true)
-    assert {:error, :closed} = Native.init_audio_stream(native, 2, 44_100, 0, <<>>)
+    assert {:error, :closed_by_us} = Native.try_connect(native)
+    assert {:error, :closed_by_us} = Native.write_video_frame(native, <<0>>, 0, 0, true)
+    assert {:error, :closed_by_us} = Native.init_audio_stream(native, 2, 44_100, 0, <<>>)
   end
 end
