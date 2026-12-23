@@ -433,8 +433,13 @@ defmodule Membrane.RTMP.Sink do
     end
   end
 
-  defp connection_closed(%{on_connection_closed: :raise}), do: raise(ConnectionClosedError)
-  defp connection_closed(state), do: %{state | connection_closed?: true}
+  defp connection_closed(state) do
+    # The remote side may have closed only its sending direction, so we still end the publish and close ours.
+    Native.finalize_stream(state.native)
+
+    if state.on_connection_closed == :raise, do: raise(ConnectionClosedError)
+    %{state | connection_closed?: true}
+  end
 
   defp unless_connection_closed(_actions, %{connection_closed?: true} = state),
     do: {[notify_parent: :connection_closed], state}
