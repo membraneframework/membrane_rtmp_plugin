@@ -38,10 +38,18 @@ defmodule Membrane.RTMP.Sink do
       :reset_timestamps,
       :video_bitrate,
       :audio_bitrate,
+      :on_connection_closed,
       :frame_buffer,
       :forward_mode?
     ]
-    defstruct @enforce_keys ++ [attempts: 0, native: nil, ready?: false, video_base_dts: nil]
+    defstruct @enforce_keys ++
+                [
+                  attempts: 0,
+                  native: nil,
+                  ready?: false,
+                  video_base_dts: nil,
+                  connection_closed?: false
+                ]
 
     @type t :: %__MODULE__{
             rtmp_url: String.t(),
@@ -50,6 +58,7 @@ defmodule Membrane.RTMP.Sink do
             reset_timestamps: boolean(),
             video_bitrate: non_neg_integer(),
             audio_bitrate: non_neg_integer(),
+            on_connection_closed: :raise_error | :drop_buffers,
             attempts: non_neg_integer(),
             native: reference() | nil,
             # Keys here are the pad names.
@@ -60,7 +69,8 @@ defmodule Membrane.RTMP.Sink do
             # remaining pad are simply forwarded to the output.
             # Always on if a single track is connected
             forward_mode?: boolean(),
-            video_base_dts: Membrane.Time.t() | nil
+            video_base_dts: Membrane.Time.t() | nil,
+            connection_closed?: boolean()
           }
   end
 
@@ -121,6 +131,17 @@ defmodule Membrane.RTMP.Sink do
                 Audio bitrate in bits per second, advertised as `audiodatarate` in the FLV metadata.
                 `0` leaves it undeclared.
                 """
+              ],
+              on_connection_closed: [
+                spec: :raise_error | :drop_buffers,
+                default: :raise_error,
+                description: """
+                Defines behavior for handling buffers if connection is unexpectedly closed:
+                - `:raise_error` - Raise `Membrane.RTMP.Sink.ClosedByPeerError` when writing to
+                a closed connection.
+                - `:drop_buffers` - Drop buffers if connection is closed. The sink sends
+                `:connection_closed` notification to its parent once it notices that.
+                """
               ]
 
   @impl true
@@ -150,6 +171,7 @@ defmodule Membrane.RTMP.Sink do
       reset_timestamps: options.reset_timestamps,
       video_bitrate: options.video_bitrate,
       audio_bitrate: options.audio_bitrate,
+      on_connection_closed: options.on_connection_closed,
       frame_buffer: frame_buffer,
       forward_mode?: single_track?
     }
@@ -245,7 +267,8 @@ defmodule Membrane.RTMP.Sink do
   end
 
   def handle_buffer(pad, buffer, _ctx, %{forward_mode?: true} = state) do
-    {[demand: pad], write_frame(state, pad, buffer)}
+    {actions, state} = write_frame(state, pad, buffer)
+    {actions ++ [demand: pad], state}
   end
 
   def handle_buffer(pad, buffer, _ctx, state) do
@@ -278,8 +301,8 @@ defmodule Membrane.RTMP.Sink do
           end
           |> then(&Pad.ref(&1, 0))
 
-        state = flush_frame_buffer(state)
-        {[demand: other_pad], %{state | forward_mode?: true}}
+        {actions, state} = flush_frame_buffer(state)
+        {actions ++ [demand: other_pad], %{state | forward_mode?: true}}
 
       true ->
         {[], state}
@@ -346,12 +369,10 @@ defmodule Membrane.RTMP.Sink do
         |> Ratio.ceil()
       end)
 
-    state =
-      state
-      |> write_frame(pad, buffer)
-      |> put_frame(pad, nil)
+    {actions, state} = write_frame(state, pad, buffer)
+    state = put_frame(state, pad, nil)
 
-    {build_demand(state), state}
+    {actions ++ build_demand(state), state}
   end
 
   defp flush_frame_buffer(%{frame_buffer: frame_buffer} = state) do
@@ -362,10 +383,9 @@ defmodule Membrane.RTMP.Sink do
         Buffer.get_dts_or_pts(left) <= Buffer.get_dts_or_pts(right)
       end)
 
-    Enum.reduce(pads_with_buffer, state, fn {pad, buffer}, state ->
-      state
-      |> write_frame(pad, buffer)
-      |> put_frame(pad, nil)
+    Enum.flat_map_reduce(pads_with_buffer, state, fn {pad, buffer}, state ->
+      {actions, state} = write_frame(state, pad, buffer)
+      {actions, put_frame(state, pad, nil)}
     end)
   end
 
@@ -373,40 +393,39 @@ defmodule Membrane.RTMP.Sink do
     %{state | frame_buffer: Map.put(state.frame_buffer, pad, buffer)}
   end
 
+  defp write_frame(%{connection_closed?: true} = state, _pad, _buffer), do: {[], state}
+
   defp write_frame(state, Pad.ref(:audio, 0), buffer) do
     buffer_pts = Ratio.ceil(buffer.pts)
 
-    case Native.write_audio_frame(state.native, buffer.payload, buffer_pts) do
-      {:ok, native} ->
-        %{state | native: native}
-
-      {:error, :closed_by_peer} ->
-        raise ClosedByPeerError
-
-      {:error, reason} ->
-        raise "writing audio frame failed with reason: #{inspect(reason)}"
-    end
+    Native.write_audio_frame(state.native, buffer.payload, buffer_pts)
+    |> handle_write_result(:audio, state)
   end
 
   defp write_frame(state, Pad.ref(:video, 0), buffer) do
     {{dts, pts}, state} = buffer_timings(buffer, state)
 
-    case Native.write_video_frame(
-           state.native,
-           buffer.payload,
-           dts,
-           pts,
-           buffer.metadata.h264.key_frame?
-         ) do
-      {:ok, native} ->
-        %{state | native: native}
+    Native.write_video_frame(
+      state.native,
+      buffer.payload,
+      dts,
+      pts,
+      buffer.metadata.h264.key_frame?
+    )
+    |> handle_write_result(:video, state)
+  end
 
-      {:error, :closed_by_peer} ->
-        raise ClosedByPeerError
+  defp handle_write_result({:ok, native}, _type, state), do: {[], %{state | native: native}}
 
-      {:error, reason} ->
-        raise "writing video frame failed with reason: #{inspect(reason)}"
+  defp handle_write_result({:error, :closed_by_peer}, _type, state) do
+    case state.on_connection_closed do
+      :raise_error -> raise ClosedByPeerError
+      :drop_buffers -> {[notify_parent: :connection_closed], %{state | connection_closed?: true}}
     end
+  end
+
+  defp handle_write_result({:error, reason}, type, _state) do
+    raise "writing #{type} frame failed with reason: #{inspect(reason)}"
   end
 
   defp buffer_timings(buffer, state) do

@@ -107,6 +107,27 @@ defmodule Membrane.RTMP.SinkTest do
     |> assert_closed_by_peer()
   end
 
+  @tag :tmp_dir
+  test "Drops buffers and notifies the parent when the server closes the connection" do
+    handle_new_client = fn client_ref, _app, _stream_key ->
+      Membrane.RTMPServer.ClientHandler.demand_data(client_ref, 1)
+
+      spawn(fn ->
+        Process.sleep(300)
+        Process.exit(client_ref, :kill)
+      end)
+
+      Membrane.RTMP.Source.ClientHandlerImpl
+    end
+
+    pipeline =
+      start_sink_pipeline_with_server(handle_new_client, on_connection_closed: :drop_buffers)
+
+    assert_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 5_000)
+    refute_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 500)
+    assert Process.alive?(pipeline)
+  end
+
   defmodule ReportingClientHandler do
     @behaviour Membrane.RTMPServer.ClientHandler
 
@@ -170,7 +191,7 @@ defmodule Membrane.RTMP.SinkTest do
                    5_000
   end
 
-  defp start_sink_pipeline_with_server(handle_new_client) do
+  defp start_sink_pipeline_with_server(handle_new_client, sink_opts \\ []) do
     import Membrane.ChildrenSpec
 
     {:ok, server} = Membrane.RTMPServer.start_link(port: 0, handle_new_client: handle_new_client)
@@ -198,7 +219,10 @@ defmodule Membrane.RTMP.SinkTest do
     spec =
       child(:source, source)
       |> via_in(Pad.ref(:audio, 0))
-      |> child(:rtmp_sink, %Membrane.RTMP.Sink{rtmp_url: rtmp_url, tracks: [:audio]})
+      |> child(
+        :rtmp_sink,
+        struct!(Membrane.RTMP.Sink, [rtmp_url: rtmp_url, tracks: [:audio]] ++ sink_opts)
+      )
 
     Pipeline.start_supervised!(spec: spec, test_process: self())
   end
