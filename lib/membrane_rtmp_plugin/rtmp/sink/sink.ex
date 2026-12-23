@@ -260,6 +260,10 @@ defmodule Membrane.RTMP.Sink do
   end
 
   @impl true
+  def handle_buffer(_pad, _buffer, _ctx, %{closed_by_peer?: true} = state) do
+    {[], state}
+  end
+
   def handle_buffer(pad, buffer, _ctx, %{ready?: false} = state) do
     {[], fill_frame_buffer(state, pad, buffer)}
   end

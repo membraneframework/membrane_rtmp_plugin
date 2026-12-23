@@ -93,6 +93,7 @@ defmodule Membrane.RTMP.SinkTest do
     pipeline = start_sink_pipeline_with_closing_server(on_closed_by_peer: :notify)
 
     assert_pipeline_notified(pipeline, :rtmp_sink, :closed_by_peer, 5_000)
+    refute_pipeline_notified(pipeline, :rtmp_sink, :closed_by_peer, 300)
     Pipeline.terminate(pipeline)
   end
 
