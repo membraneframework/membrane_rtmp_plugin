@@ -136,7 +136,7 @@ defmodule Membrane.RTMP.Sink do
                 spec: :raise_error | :drop_buffers,
                 default: :raise_error,
                 description: """
-                Defines behavior for handling buffers if connection is unexpectedly closed:
+                Defines behavior when the connection closes unexpectedly:
                 - `:raise_error` - Raise `Membrane.RTMP.Sink.ClosedByPeerError` when writing to
                 a closed connection.
                 - `:drop_buffers` - Drop buffers if connection is closed. The sink sends
