@@ -437,14 +437,20 @@ defmodule Membrane.RTMP.Sink do
     # The remote side may have closed only its sending direction, so we still end the publish and close ours.
     Native.finalize_stream(state.native)
 
-    if state.on_closed_by_peer == :raise, do: raise(ClosedByPeerError)
+    if state.on_closed_by_peer == :raise do
+      raise ClosedByPeerError
+    end
+
     %{state | closed_by_peer?: true}
   end
 
-  defp unless_closed_by_peer(_actions, %{closed_by_peer?: true} = state),
-    do: {[notify_parent: :closed_by_peer], state}
+  defp unless_closed_by_peer(_actions, %{closed_by_peer?: true} = state) do
+    {[notify_parent: :closed_by_peer], state}
+  end
 
-  defp unless_closed_by_peer(actions, state), do: {actions, state}
+  defp unless_closed_by_peer(actions, state) do
+    {actions, state}
+  end
 
   defp buffer_timings(buffer, state) do
     dts = buffer.dts || buffer.pts
