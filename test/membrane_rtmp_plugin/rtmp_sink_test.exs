@@ -201,13 +201,19 @@ defmodule Membrane.RTMP.SinkTest do
       {ReportingClientHandler, test_pid}
     end
 
+    resend_stream_format = :atomics.new(1, [])
+    sink_opts = [on_connection_closed: :drop_buffers]
+
     pipeline =
-      start_sink_pipeline_with_server(handle_new_client, on_connection_closed: :drop_buffers)
+      start_sink_pipeline_with_server(handle_new_client, sink_opts, resend_stream_format)
 
     assert_pipeline_notified(pipeline, :rtmp_sink, :connection_closed, 5_000)
     assert_receive :delete_stream, 2_000
     assert_receive :connection_closed, 2_000
-    assert Process.alive?(pipeline)
+
+    ref = Process.monitor(pipeline)
+    :atomics.put(resend_stream_format, 1, 1)
+    refute_receive {:DOWN, ^ref, :process, _pid, _reason}, 500
   end
 
   defp assert_closed_by_peer(pipeline) do
@@ -219,7 +225,11 @@ defmodule Membrane.RTMP.SinkTest do
                    5_000
   end
 
-  defp start_sink_pipeline_with_server(handle_new_client, sink_opts \\ []) do
+  defp start_sink_pipeline_with_server(
+         handle_new_client,
+         sink_opts \\ [],
+         resend_stream_format \\ :atomics.new(1, [])
+       ) do
     import Membrane.ChildrenSpec
 
     {:ok, server} = Membrane.RTMPServer.start_link(port: 0, handle_new_client: handle_new_client)
@@ -239,7 +249,12 @@ defmodule Membrane.RTMP.SinkTest do
           %Membrane.Buffer{payload: <<0::8000>>, pts: Membrane.Time.milliseconds(pts + i)}
         end)
 
-      {[buffer: {:output, buffers}], pts + size}
+      format_actions =
+        if :atomics.get(resend_stream_format, 1) == 1,
+          do: [stream_format: {:output, stream_format}],
+          else: []
+
+      {format_actions ++ [buffer: {:output, buffers}], pts + size}
     end
 
     source = %Membrane.Testing.Source{output: {0, generator}, stream_format: stream_format}

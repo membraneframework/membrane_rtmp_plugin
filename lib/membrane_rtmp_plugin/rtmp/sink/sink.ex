@@ -205,6 +205,10 @@ defmodule Membrane.RTMP.Sink do
   end
 
   @impl true
+  def handle_stream_format(_pad, _stream_format, _ctx, %{connection_closed?: true} = state) do
+    {[], state}
+  end
+
   def handle_stream_format(
         Pad.ref(:video, 0),
         %H264{width: width, height: height, stream_structure: {_avc, dcr}},
