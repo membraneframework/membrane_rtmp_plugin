@@ -381,7 +381,7 @@ defmodule Membrane.RTMP.Sink do
         %{state | native: native}
 
       {:error, :closed_by_peer} ->
-        closed_by_peer(state)
+        raise ClosedByPeerError
 
       {:error, reason} ->
         raise "writing audio frame failed with reason: #{inspect(reason)}"
@@ -402,17 +402,11 @@ defmodule Membrane.RTMP.Sink do
         %{state | native: native}
 
       {:error, :closed_by_peer} ->
-        closed_by_peer(state)
+        raise ClosedByPeerError
 
       {:error, reason} ->
         raise "writing video frame failed with reason: #{inspect(reason)}"
     end
-  end
-
-  defp closed_by_peer(state) do
-    # The remote side may have closed only its sending direction, so we still end the publish and close ours.
-    Native.finalize_stream(state.native)
-    raise ClosedByPeerError
   end
 
   defp buffer_timings(buffer, state) do
